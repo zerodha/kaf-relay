@@ -129,6 +129,58 @@ func TestSourcePool_getCurCandidateCatchUp(t *testing.T) {
 	}
 }
 
+// TestSourcePool_setWeightCaughtUpTarget replays a start on a target that
+// already holds every source message: a source whose weight equals the
+// placeholder's replaces it, while one that trails it does not.
+func TestSourcePool_setWeightCaughtUpTarget(t *testing.T) {
+	sp := newTestSourcePool(t, []Server{{ID: 0, Weight: unhealthyWeight}, {ID: 1, Weight: unhealthyWeight}})
+	sp.setInitialOffsets(TopicOffsets{0: 9})
+
+	if _, err := sp.getCurCandidate(); !errors.Is(err, ErrorNoHealthy) {
+		t.Fatalf("getCurCandidate() before any healthcheck: error = %v, want %v", err, ErrorNoHealthy)
+	}
+
+	// A source behind the target leaves the placeholder in place.
+	sp.setWeight(0, 5)
+	if _, err := sp.getCurCandidate(); !errors.Is(err, ErrorNoHealthy) {
+		t.Fatalf("getCurCandidate() after a trailing source: error = %v, want %v", err, ErrorNoHealthy)
+	}
+
+	// A source level with the target replaces it.
+	sp.setWeight(1, 9)
+	s, err := sp.getCurCandidate()
+	if err != nil {
+		t.Fatalf("getCurCandidate() after a caught-up source: %v", err)
+	}
+	if s.ID != 1 || s.Weight != 9 {
+		t.Errorf("getCurCandidate() = {ID: %d, Weight: %d}, want {ID: 1, Weight: 9}", s.ID, s.Weight)
+	}
+}
+
+// TestSourcePool_setWeightUnhealthyCandidate verifies that marking the current
+// candidate unhealthy (as GetFetches does on a fetch error) stops it from
+// being handed out until a healthcheck reports a healthy server.
+func TestSourcePool_setWeightUnhealthyCandidate(t *testing.T) {
+	sp := newTestSourcePool(t, []Server{{ID: 0, Weight: 100, Healthy: true}, {ID: 1, Weight: 100, Healthy: true}})
+	sp.targetOffsets = TopicOffsets{0: 100}
+	sp.curCandidate = Server{ID: 1, Weight: 100, Healthy: true}
+
+	sp.setWeight(1, unhealthyWeight)
+	if _, err := sp.getCurCandidate(); !errors.Is(err, ErrorNoHealthy) {
+		t.Fatalf("getCurCandidate() after a fetch error: error = %v, want %v", err, ErrorNoHealthy)
+	}
+
+	// Next healthcheck tick: another server reports its high watermark.
+	sp.setWeight(0, 100)
+	s, err := sp.getCurCandidate()
+	if err != nil {
+		t.Fatalf("getCurCandidate() after healthcheck: %v", err)
+	}
+	if s.ID != 0 {
+		t.Errorf("getCurCandidate() ID = %d, want 0", s.ID)
+	}
+}
+
 // TestSourcePool_GetForcesHealthcheck verifies that Get nudges the healthcheck
 // loop when the candidate is refused for lagging behind the resume offset,
 // instead of only waiting for the next healthcheck tick.
