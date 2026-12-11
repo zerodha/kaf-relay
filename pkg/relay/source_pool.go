@@ -620,9 +620,26 @@ func (sp *SourcePool) setWeight(id int, weight int64) {
 			s.Healthy = true
 		}
 
+		// Only the startup placeholder set by setInitialOffsets is an unhealthy
+		// candidate; a real server becomes the candidate with a healthy weight.
+		placeholder := !sp.curCandidate.Healthy
+
+		switch {
 		// If the incoming server's weight is greater than the current candidate,
 		// promote that to the current candidate.
-		if weight > sp.curCandidate.Weight {
+		case weight > sp.curCandidate.Weight:
+			sp.curCandidate = s
+
+		// A healthy server that has exactly caught up with the target replaces the
+		// placeholder. Otherwise a relay started on a caught-up target never
+		// gets a candidate.
+		case placeholder && weight != unhealthyWeight && weight == sp.curCandidate.Weight:
+			sp.curCandidate = s
+
+		// Keep the current candidate in step with its server. When it is marked
+		// unhealthy, getCurCandidate stops handing it out, so Get backs off
+		// before reconnecting, instead of retrying the failing server at once.
+		case !placeholder && s.ID == sp.curCandidate.ID:
 			sp.curCandidate = s
 		}
 
