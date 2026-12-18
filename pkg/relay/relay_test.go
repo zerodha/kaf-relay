@@ -56,6 +56,11 @@ func produce(t *testing.T, c *kfake.Cluster, topic string, partition int32, valu
 // high watermark like main.go does.
 func newRelay(t *testing.T, sources []*kfake.Cluster, target relay.Target, tp relay.Topic) *relay.Relay {
 	t.Helper()
+	return newRelayWithConfig(t, sources, target, tp, relay.RelayCfg{})
+}
+
+func newRelayWithConfig(t *testing.T, sources []*kfake.Cluster, target relay.Target, tp relay.Topic, cfg relay.RelayCfg) *relay.Relay {
+	t.Helper()
 
 	hw, err := target.GetHighWatermark(context.Background())
 	if err != nil {
@@ -78,7 +83,7 @@ func newRelay(t *testing.T, sources []*kfake.Cluster, target relay.Target, tp re
 		t.Fatal(err)
 	}
 
-	r, err := relay.NewRelay(relay.RelayCfg{}, pool, target, tp, nil, m, testLog)
+	r, err := relay.NewRelay(cfg, pool, target, tp, nil, m, testLog)
 	if err != nil {
 		t.Fatal(err)
 	}
