@@ -83,13 +83,11 @@ type Relay struct {
 	// signalCh is used to signal when the relay poll loop should look for a new healthy server.
 	signalCh chan struct{}
 
-	// If stop-at-end is enabled, the "end" offsets of the source
-	// read at the time of boot are cached here to compare against
-	// live offsets and stop consumption.
+	// Initial resume offsets from the destination, used in stop-at-end mode.
 	targetOffsets TopicOffsets
 
-	// Live topic offsets from source.
-	srcOffsets map[int32]int64
+	// Exclusive startup offsets for source partitions still being drained.
+	pendingEnds TopicOffsets
 
 	// list of filter implementations for skipping messages
 	filters map[string]filter.Provider
@@ -121,7 +119,6 @@ func NewRelay(cfg RelayCfg, src *SourcePool, target Target, topic Topic, filters
 		topic:    topic,
 		signalCh: make(chan struct{}, 1),
 
-		srcOffsets:    make(map[int32]int64),
 		targetOffsets: offsets,
 		filters:       filters,
 	}
@@ -290,12 +287,12 @@ loop:
 						srcOffsets[lo.Partition] = lo.Offset
 					})
 
-					re.cacheSrcOffsets(srcOffsets)
+					re.setPendingEnds(srcOffsets)
 					firstPoll = false
 				}
 
-				if re.hasReachedEnd() {
-					re.log.Info("reached end of offsets; stopping relay", "id", server.ID, "server", server.Config.BootstrapBrokers, "offsets", re.srcOffsets)
+				if len(re.pendingEnds) == 0 {
+					re.log.Info("reached end of offsets; stopping relay", "id", server.ID, "server", server.Config.BootstrapBrokers)
 					return nil
 				}
 			}
@@ -316,6 +313,17 @@ loop:
 			iter := fetches.RecordIter()
 			for !iter.Done() {
 				rec := iter.Next()
+				end, pending := re.pendingEnds[rec.Partition]
+				if re.cfg.StopAtEnd {
+					// A fetch can include records appended after the startup snapshot.
+					if !pending {
+						continue
+					}
+					if rec.Offset >= end {
+						delete(re.pendingEnds, rec.Partition)
+						continue
+					}
+				}
 				// Always record the latest offsets before the messages are processed for new connections and
 				// retries to consume from where it was left off.
 				// TODO: What if the next step fails? The messages won't be read again?
@@ -327,6 +335,9 @@ loop:
 				if err := re.processMessage(ctx, rec); err != nil {
 					re.log.Error("error processing message", "err", err)
 					return err
+				}
+				if re.cfg.StopAtEnd && rec.Offset == end-1 {
+					delete(re.pendingEnds, rec.Partition)
 				}
 			}
 
@@ -367,11 +378,6 @@ func (re *Relay) checkPartitionCount(ctx context.Context, cl *kgo.Client) error 
 
 // processMessage processes the given message and forwards it to the target.
 func (re *Relay) processMessage(ctx context.Context, rec *kgo.Record) error {
-	// Decrement the end offsets for the given topic and partition till we reach 0
-	if re.cfg.StopAtEnd {
-		re.decrementSourceOffset(rec.Partition)
-	}
-
 	// If there are filters, run the message through them to decide whether
 	// the message has to be skipped or written to the target.
 	if re.filters != nil {
@@ -429,32 +435,15 @@ func (re *Relay) processMessage(ctx context.Context, rec *kgo.Record) error {
 	return nil
 }
 
-// decrementSourceOffset decrements the offset count for the given topic and partition in the source offsets map.
-func (re *Relay) decrementSourceOffset(partition int32) {
-	if offset, found := re.srcOffsets[partition]; found && offset > 0 {
-		re.srcOffsets[partition] -= 1
-	}
-}
-
-// cacheSrcOffsets sets the end offsets of the consumer during bootup to exit on consuming everything.
-func (re *Relay) cacheSrcOffsets(of map[int32]int64) {
-	re.srcOffsets = of
-	// Read till the destination offsets and reduce it from the target weight.
-	for p, o := range re.targetOffsets {
-		if _, ok := re.srcOffsets[p]; ok {
-			re.srcOffsets[p] -= o
+// setPendingEnds initializes the exclusive end offset of each partition that
+// still has records to relay at startup.
+func (re *Relay) setPendingEnds(ends TopicOffsets) {
+	re.pendingEnds = ends
+	for p, end := range ends {
+		if re.targetOffsets[p] >= end {
+			delete(re.pendingEnds, p)
 		}
 	}
-}
-
-// hasReachedEnd reports if there is any pending messages in given topic-partition.
-func (re *Relay) hasReachedEnd() bool {
-	for _, o := range re.srcOffsets {
-		if o > 0 {
-			return false
-		}
-	}
-	return true
 }
 
 func nsToBytes(ns int64) []byte {
